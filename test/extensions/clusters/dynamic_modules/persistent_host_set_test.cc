@@ -547,6 +547,82 @@ TEST_F(PersistentHostPartitionsTest, RefreshHealthMakesPendingChangesUnknown) {
   EXPECT_EQ(addresses({members_[1]}), handOut());
 }
 
+// A set holds the same views as a full pass while its locality count goes one, two, one and zero.
+TEST_F(PersistentHostPartitionsTest, LocalityCountGoesOneTwoOne) {
+  const HostSharedPtr a1 = makeHost(1, "a");
+  const HostSharedPtr a2 = makeHost(2, "a");
+  const HostSharedPtr a3 = makeHost(3, "a");
+  a2->healthFlagSet(Host::HealthFlag::FAILED_ACTIVE_HC);
+  delta(0, {a1, a2}, {});
+  members_ = {a1, a2};
+  expectMatchesFullPartition();
+  EXPECT_EQ(1, priority_set_.hostSetsPerPriority()[0]->hostsPerLocality().get().size());
+
+  // A second locality splits the buckets, and health changes reach both views.
+  const HostSharedPtr b1 = makeHost(4, "b");
+  delta(0, {b1}, {});
+  members_ = {a1, a2, b1};
+  expectMatchesFullPartition();
+  a1->healthFlagSet(Host::HealthFlag::DEGRADED_ACTIVE_HC);
+  EXPECT_TRUE(healthChange(0, a1));
+  expectMatchesFullPartition();
+
+  // Back to one locality, then more hosts in it.
+  delta(0, {}, {b1});
+  members_ = {a1, a2};
+  expectMatchesFullPartition();
+  EXPECT_EQ(1, priority_set_.hostSetsPerPriority()[0]->hostsPerLocality().get().size());
+  delta(0, {a3}, {a2});
+  a1->healthFlagClear(Host::HealthFlag::DEGRADED_ACTIVE_HC);
+  EXPECT_TRUE(healthChange(0, a1));
+  members_ = {a1, a3};
+  expectMatchesFullPartition();
+
+  delta(0, {}, {a1, a3});
+  members_ = {};
+  expectMatchesFullPartition();
+  EXPECT_EQ(0, priority_set_.hostSetsPerPriority()[0]->hostsPerLocality().get().size());
+}
+
+// A delta larger than a quarter of the hosts rebuilds the partitions. Survivors keep their
+// placement and pending health changes, hosts that are removed lose theirs, and emptied localities
+// go.
+TEST_F(PersistentHostPartitionsTest, LargeDeltaRebuildKeepsViewsAndHealthChanges) {
+  for (uint32_t i = 0; i < 12; ++i) {
+    members_.push_back(makeHost(i, i < 8 ? "a" : "b"));
+  }
+  delta(0, members_, {});
+  EXPECT_EQ(std::vector<std::string>{}, handOut());
+
+  members_[0]->healthFlagSet(Host::HealthFlag::FAILED_ACTIVE_HC);
+  EXPECT_TRUE(healthChange(0, members_[0]));
+  members_[1]->healthFlagSet(Host::HealthFlag::DEGRADED_EDS_HEALTH);
+  EXPECT_TRUE(healthChange(0, members_[1]));
+  members_[2]->healthFlagSet(Host::HealthFlag::FAILED_ACTIVE_HC);
+  EXPECT_TRUE(healthChange(0, members_[2]));
+
+  // Removes 5 of 12 hosts, including all of zone "b" and a host with a pending health change, and
+  // adds 4 in a new zone.
+  const HostVector removed{members_[2], members_[8], members_[9], members_[10], members_[11]};
+  HostVector added;
+  for (uint32_t i = 20; i < 24; ++i) {
+    added.push_back(makeHost(i, "c"));
+  }
+  delta(0, added, removed);
+  EXPECT_EQ(addresses({members_[0], members_[1]}), handOut());
+
+  HostVector expected(members_.begin(), members_.begin() + 8);
+  expected.erase(expected.begin() + 2);
+  expected.insert(expected.end(), added.begin(), added.end());
+  members_ = expected;
+  expectMatchesFullPartition();
+
+  // The rebuilt sets still take small deltas.
+  delta(0, {}, {added[0]});
+  members_.erase(std::find(members_.begin(), members_.end(), added[0]));
+  expectMatchesFullPartition();
+}
+
 // The bulk healthy walk visits the healthy hosts in healthyHosts() order, on the main thread and on
 // a worker.
 TEST_F(PersistentHostPartitionsTest, ForEachHealthyHostMatchesHealthyHosts) {

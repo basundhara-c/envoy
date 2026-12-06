@@ -8,6 +8,7 @@
 #include "source/common/common/persistent_hash_map.h"
 
 #include "absl/container/flat_hash_map.h"
+#include "absl/container/flat_hash_set.h"
 
 namespace Envoy {
 namespace Extensions {
@@ -34,6 +35,9 @@ using Upstream::LocalityWeightsConstSharedPtr;
 using Upstream::PrioritySet;
 
 namespace {
+
+// A delta of more than 1/RebuildDeltaFactor of the hosts rebuilds the partitions.
+constexpr size_t RebuildDeltaFactor = 4;
 
 // A persistent set of hosts keyed by host. Copying it shares its nodes.
 using HostsByHost = PersistentHashMap<const Host*, HostSharedPtr>;
@@ -148,11 +152,14 @@ struct LocalityPartitions {
 
 struct PersistentHostSet::Partitions {
   void add(const HostSharedPtr& host) {
+    // Before the top-level add, so a second locality copies the views without this host.
+    LocalityPartitions& bucket = localityFor(host->locality());
     all.add(host);
     health.place(host);
-    LocalityPartitions& bucket = localityFor(host->locality());
-    bucket.all.add(host);
-    bucket.health.place(host);
+    if (!shared_bucket) {
+      bucket.all.add(host);
+      bucket.health.place(host);
+    }
   }
 
   void remove(const HostSharedPtr& host) {
@@ -166,10 +173,58 @@ struct PersistentHostSet::Partitions {
       return;
     }
     const size_t index = it->second;
-    LocalityPartitions& bucket = *localities[index];
-    bucket.all.remove(host.get());
-    bucket.health.remove(host.get());
+    if (!shared_bucket) {
+      LocalityPartitions& bucket = *localities[index];
+      bucket.all.remove(host.get());
+      bucket.health.remove(host.get());
+    }
     eraseLocalityIfEmpty(index);
+  }
+
+  // The partitions after removing `removed` and then adding `added`, built into fresh maps whose
+  // nodes nothing shares, so inserting needs no path copies. Surviving hosts keep their placement
+  // and pending health changes, and the localities keep their order.
+  std::unique_ptr<Partitions> rebuilt(const HostVector& added, const HostVector& removed) const {
+    auto fresh = std::make_unique<Partitions>();
+    std::vector<envoy::config::core::v3::Locality> order(localities.size());
+    for (const auto& [locality, index] : locality_index) {
+      order[index] = locality;
+    }
+    for (const auto& locality : order) {
+      fresh->localityFor(locality);
+    }
+    absl::flat_hash_set<const Host*> dropped;
+    for (const auto& host : removed) {
+      dropped.insert(host.get());
+    }
+    all.hosts().forEach([&](const Host* key, const HostSharedPtr& host) {
+      if (dropped.contains(key)) {
+        return;
+      }
+      fresh->all.add(host);
+      copyPlacement(health, fresh->health, host);
+      if (!fresh->shared_bucket) {
+        const auto it = fresh->locality_index.find(host->locality());
+        if (it != fresh->locality_index.end()) {
+          LocalityPartitions& bucket = *fresh->localities[it->second];
+          bucket.all.add(host);
+          copyPlacement(health, bucket.health, host);
+        }
+      }
+    });
+    fresh->health_changed = health_changed;
+    if (fresh->health_changed.has_value()) {
+      for (const auto& host : removed) {
+        fresh->health_changed->erase(host.get());
+      }
+    }
+    for (size_t index = fresh->localities.size(); index-- > 0;) {
+      fresh->eraseLocalityIfEmpty(index);
+    }
+    for (const auto& host : added) {
+      fresh->add(host);
+    }
+    return fresh;
   }
 
   void reclassifyAll() {
@@ -182,9 +237,11 @@ struct PersistentHostSet::Partitions {
       return false;
     }
     health.place(host);
-    const auto it = locality_index.find(host->locality());
-    if (it != locality_index.end()) {
-      localities[it->second]->health.place(host);
+    if (!shared_bucket) {
+      const auto it = locality_index.find(host->locality());
+      if (it != locality_index.end()) {
+        localities[it->second]->health.place(host);
+      }
     }
     return true;
   }
@@ -195,7 +252,7 @@ struct PersistentHostSet::Partitions {
                        health.excluded.hosts()};
     snapshot->localities.reserve(localities.size());
     for (const auto& bucket : localities) {
-      snapshot->localities.push_back(bucket->views());
+      snapshot->localities.push_back(shared_bucket ? snapshot->hosts : bucket->views());
     }
     snapshot->health_changed = health_changed;
     return snapshot;
@@ -204,6 +261,12 @@ struct PersistentHostSet::Partitions {
   LocalityPartitions& localityFor(const envoy::config::core::v3::Locality& locality) {
     const auto [it, inserted] = locality_index.try_emplace(locality, localities.size());
     if (inserted) {
+      if (localities.size() == 1 && shared_bucket) {
+        // The first bucket stops standing in for the top-level views. Copying them shares nodes.
+        localities[0]->all = all;
+        localities[0]->health = health;
+        shared_bucket = false;
+      }
       localities.push_back(std::make_unique<LocalityPartitions>());
     }
     return *localities[it->second];
@@ -211,7 +274,7 @@ struct PersistentHostSet::Partitions {
 
   // Drops an emptied bucket, keeping the order of the others.
   void eraseLocalityIfEmpty(size_t index) {
-    if (localities[index]->all.size() != 0) {
+    if ((shared_bucket ? all : localities[index]->all).size() != 0) {
       return;
     }
     localities.erase(localities.begin() + index);
@@ -221,13 +284,30 @@ struct PersistentHostSet::Partitions {
         --bucket_index;
       }
     }
+    if (localities.size() <= 1) {
+      // Back to one locality: its views equal the top-level ones again.
+      for (auto& bucket : localities) {
+        bucket->all = IndexedHosts();
+        bucket->health = HealthViews();
+      }
+      shared_bucket = true;
+    }
+  }
+
+  static void copyPlacement(const HealthViews& from, HealthViews& to, const HostSharedPtr& host) {
+    const Host* key = host.get();
+    to.healthy.setPresent(host, from.healthy.contains(key));
+    to.degraded.setPresent(host, from.degraded.contains(key));
+    to.excluded.setPresent(host, from.excluded.contains(key));
   }
 
   IndexedHosts all;
   HealthViews health;
   // Buckets are created by the first host of a locality and dropped with the last one, so none is
-  // empty and there is no local locality.
+  // empty and there is no local locality. While at most one bucket exists it holds no views, since
+  // they would equal the top-level ones; the snapshot hands those out in its place.
   std::vector<std::unique_ptr<LocalityPartitions>> localities;
+  bool shared_bucket{true};
   absl::flat_hash_map<envoy::config::core::v3::Locality, size_t, Upstream::LocalityHash,
                       Upstream::LocalityEqualTo>
       locality_index;
@@ -381,6 +461,11 @@ PersistentHostSet::applyMembershipDelta(const HostVector& hosts_added,
   ENVOY_BUG(localityWeights() == nullptr,
             "locality weights are not supported with persistent host partitions");
   beginChange();
+  // Past this size, patching costs more than building afresh.
+  if ((hosts_added.size() + hosts_removed.size()) * RebuildDeltaFactor > partitions_->all.size()) {
+    partitions_ = partitions_->rebuilt(hosts_added, hosts_removed);
+    return partitionsChanged();
+  }
   for (const auto& host : hosts_removed) {
     partitions_->remove(host);
   }
